@@ -99,3 +99,48 @@ pub fn rle_decode<const OUT_BYTES: usize>(encoded: &[u8]) -> Result<QuatBuffer<O
 
     Ok(out)
 }
+
+/// Encodes `input` using first-order modulo-4 differences (`d[0] = x[0]`, `d[i] = (x[i] - x[i-1]) mod 4`).
+pub fn delta_encode<const BUF_BYTES: usize>(
+    input: &QuatBuffer<BUF_BYTES>,
+) -> Result<QuatBuffer<BUF_BYTES>, QuatError> {
+    let mut out = QuatBuffer::<BUF_BYTES>::new();
+    let len = input.len();
+    if len == 0 {
+        return Ok(out);
+    }
+
+    let mut prev = input.get(0)?;
+    out.push(prev)?;
+
+    for i in 1..len {
+        let curr = input.get(i)?;
+        let delta = curr.wrapping_sub_quat(prev);
+        out.push(delta)?;
+        prev = curr;
+    }
+
+    Ok(out)
+}
+
+/// Decodes a delta-encoded `QuatBuffer` back into the original quaternary sequence.
+pub fn delta_decode<const BUF_BYTES: usize>(
+    encoded: &QuatBuffer<BUF_BYTES>,
+) -> Result<QuatBuffer<BUF_BYTES>, QuatError> {
+    let mut out = QuatBuffer::<BUF_BYTES>::new();
+    let len = encoded.len();
+    if len == 0 {
+        return Ok(out);
+    }
+
+    let mut curr = encoded.get(0)?;
+    out.push(curr)?;
+
+    for i in 1..len {
+        let delta = encoded.get(i)?;
+        curr = curr.wrapping_add_quat(delta);
+        out.push(curr)?;
+    }
+
+    Ok(out)
+}

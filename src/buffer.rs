@@ -1,5 +1,7 @@
 use crate::error::QuatError;
 use crate::quat::Quat;
+use core::iter::FromIterator;
+use core::ops::Index;
 
 /// Fixed-capacity `no_std` buffer that packs 4 quats (8 bits total) into each `u8` byte.
 /// `MAX_BYTES` defines the backing byte array size, supporting up to `MAX_BYTES * 4` quats.
@@ -204,5 +206,79 @@ impl<'a, const MAX_BYTES: usize> IntoIterator for &'a QuatBuffer<MAX_BYTES> {
 
     fn into_iter(self) -> Self::IntoIter {
         self.iter()
+    }
+}
+
+impl<const MAX_BYTES: usize> Index<usize> for QuatBuffer<MAX_BYTES> {
+    type Output = Quat;
+
+    /// Panics if `index >= self.len()`. Prefer `get(index)` for fallible access.
+    #[inline]
+    fn index(&self, index: usize) -> &Self::Output {
+        // Static lookup table avoids returning a reference to a temporary stack value.
+        const QUAT_REFS: [Quat; 4] = [Quat::Zero, Quat::One, Quat::Two, Quat::Three];
+        match self.get(index) {
+            Ok(Quat::Zero) => &QUAT_REFS[0],
+            Ok(Quat::One) => &QUAT_REFS[1],
+            Ok(Quat::Two) => &QUAT_REFS[2],
+            Ok(Quat::Three) => &QUAT_REFS[3],
+            Err(_) => panic!("QuatBuffer index out of bounds"),
+        }
+    }
+}
+
+impl<const MAX_BYTES: usize> FromIterator<Quat> for QuatBuffer<MAX_BYTES> {
+    fn from_iter<T: IntoIterator<Item = Quat>>(iter: T) -> Self {
+        let mut buf = Self::new();
+        for q in iter {
+            if buf.push(q).is_err() {
+                break;
+            }
+        }
+        buf
+    }
+}
+
+impl<const MAX_BYTES: usize> Extend<Quat> for QuatBuffer<MAX_BYTES> {
+    fn extend<T: IntoIterator<Item = Quat>>(&mut self, iter: T) {
+        for q in iter {
+            if self.push(q).is_err() {
+                break;
+            }
+        }
+    }
+}
+
+impl<const MAX_BYTES: usize> QuatBuffer<MAX_BYTES> {
+    /// Copies raw packed bytes directly into backing storage without per-element bit shifts.
+    /// Returns the number of packed bytes copied.
+    pub fn push_packed_bytes(&mut self, packed: &[u8], quat_count: usize) -> Result<usize, QuatError> {
+        let max_quats = self.capacity();
+        let new_total = self
+            .len
+            .checked_add(quat_count)
+            .ok_or(QuatError::CapacityOverflow)?;
+        if new_total > max_quats {
+            return Err(QuatError::BufferFull);
+        }
+
+        let needed_bytes = quat_count.div_ceil(4);
+        let avail_bytes = MAX_BYTES.saturating_sub(self.len.div_ceil(4));
+        if needed_bytes > avail_bytes {
+            return Err(QuatError::BufferFull);
+        }
+
+        // Only safe when current `self.len` is byte-aligned (multiple of 4 quats).
+        if self.len % 4 != 0 {
+            return Err(QuatError::InvalidByteLength {
+                expected_max: avail_bytes,
+                actual: needed_bytes,
+            });
+        }
+
+        let start_byte = self.len / 4;
+        self.data[start_byte..start_byte + needed_bytes].copy_from_slice(&packed[..needed_bytes]);
+        self.len = new_total;
+        Ok(needed_bytes)
     }
 }

@@ -3,7 +3,7 @@
 //! `quat_iot` is a `no_std` Rust library for packing 2-bit quaternary values
 //! (`00`, `01`, `10`, `11`) into compact buffers, ring queues, RLE streams, and framed IoT packets.
 
-pub mod buffer;
+pub mod buffer;  
 pub mod error;
 pub mod frame;
 pub mod quat;
@@ -24,6 +24,14 @@ mod tests {
     use super::*;
     use std::println;
     use std::time::Instant;
+    use crate::frame::FrameReassembler;
+    use crate::frame::decode_delimited;
+    use crate::frame::FRAME_FLAG_NONE;
+    use crate::rle::delta_decode;
+    use crate::ring::StreamStats;
+    use crate::ring::WatermarkConfig;
+    use crate::rle::delta_encode;
+    use crate::frame::encode_delimited;
 
     fn report_bench(name: &str, iterations: u128, elapsed_ns: u128, details: &str) {
         let ns_per_op = if iterations > 0 {
@@ -346,6 +354,169 @@ mod tests {
             total_quats,
             elapsed,
             "1M quats (250kB raw -> 62.5kB packed)",
+        );
+    }
+
+    #[test]
+    fn test_13_quat_ops_and_alu() {
+        let start = Instant::now();
+        let iters = 25_000u128;
+
+        for _ in 0..iters {
+            assert_eq!(Quat::Three & Quat::One, Quat::One);
+            assert_eq!(Quat::One | Quat::Two, Quat::Three);
+            assert_eq!(Quat::Three ^ Quat::One, Quat::Two);
+            assert_eq!(!Quat::One, Quat::Two);
+
+            assert_eq!(Quat::mux2(Quat::Zero, Quat::One, Quat::Three), Quat::One);
+            assert_eq!(Quat::mux2(Quat::Two, Quat::One, Quat::Three), Quat::Three);
+            assert_eq!(
+                Quat::mux4(Quat::Two, Quat::Zero, Quat::One, Quat::Two, Quat::Three),
+                Quat::Two
+            );
+
+            assert_eq!(Quat::Two.saturating_add(Quat::Two), Quat::Three);
+            assert_eq!(Quat::Two.min_quat(Quat::One), Quat::One);
+            assert_eq!(Quat::Two.max_quat(Quat::One), Quat::Two);
+            assert_eq!(Quat::Two.consensus(Quat::Two), Quat::Two);
+            assert_eq!(Quat::Two.consensus(Quat::One), Quat::Zero);
+            assert_eq!(Quat::Three.cmp_eq_quat(Quat::Three), Quat::Three);
+            assert_eq!(Quat::Three.cmp_gt_quat(Quat::One), Quat::Three);
+            assert_eq!(Quat::Three.wrapping_add_quat(Quat::Two), Quat::One);
+            assert_eq!(Quat::One.wrapping_sub_quat(Quat::Two), Quat::Three);
+
+            assert_eq!(Quat::alu_op(0, Quat::Two, Quat::Two), Quat::Three);
+            assert_eq!(Quat::alu_op(1, Quat::One, Quat::Two), Quat::Three);
+            assert_eq!(Quat::alu_op(2, Quat::Two, Quat::One), Quat::One);
+            assert_eq!(Quat::alu_op(3, Quat::Two, Quat::One), Quat::Two);
+        }
+
+        let elapsed = start.elapsed().as_nanos();
+        report_bench("13_quat_ops_and_alu", iters, elapsed, "ops + mux + ALU");
+    }
+
+    #[test]
+    fn test_14_buffer_index_iter_and_packed_push() {
+        let start = Instant::now();
+        let iters = 25_000u128;
+
+        for _ in 0..iters {
+            let items = [Quat::Zero, Quat::One, Quat::Two, Quat::Three];
+            let mut buf: QuatBuffer<2> = items.iter().copied().collect();
+            assert_eq!(buf[0], Quat::Zero);
+            assert_eq!(buf[3], Quat::Three);
+
+            buf.extend([Quat::One, Quat::Two]);
+            assert_eq!(buf.len(), 6);
+
+            let mut packed_buf: QuatBuffer<4> = QuatBuffer::new();
+            let packed = [0b11_10_01_00u8];
+            let copied = packed_buf.push_packed_bytes(&packed, 4).unwrap();
+            assert_eq!(copied, 1);
+            assert_eq!(packed_buf.len(), 4);
+            assert_eq!(packed_buf[2], Quat::Two);
+        }
+
+        let elapsed = start.elapsed().as_nanos();
+        report_bench(
+            "14_buffer_index_collect_packed",
+            iters,
+            elapsed,
+            "Index + FromIterator + Extend + packed",
+        );
+    }
+
+    #[test]
+    fn test_15_ring_stream_watermarks_and_delta_rle() {
+        let start = Instant::now();
+        let iters = 25_000u128;
+
+        for _ in 0..iters {
+            let mut ring: QuatRingBuffer<2> = QuatRingBuffer::new();
+            let mut stats = StreamStats::default();
+            let wm = WatermarkConfig { low: 1, high: 4 };
+
+            let pushed = ring.push_stream(&[Quat::One, Quat::Two, Quat::Three, Quat::Zero]);
+            assert_eq!(pushed, 4);
+            assert_eq!(ring.peek_at(2).unwrap(), Quat::Three);
+            assert!(ring.is_above_high_watermark(wm));
+
+            let evicted = ring
+                .push_overwrite_tracked(Quat::One, Some(wm), &mut stats)
+                .unwrap();
+            assert!(evicted == Some(Quat::One) || evicted.is_none());
+            let expected_overwritten = if evicted.is_some() { 1 } else { 0 };
+            assert_eq!(stats.overwritten, expected_overwritten);
+
+            let mut drained = [Quat::Zero; 2];
+            let n = ring.drain_into(&mut drained);
+            assert_eq!(n, 2);
+            let wm_after = WatermarkConfig { low: 3, high: 4 };
+            assert!(ring.is_below_low_watermark(wm_after));
+
+            let mut seq_buf: QuatBuffer<4> = QuatBuffer::new();
+            seq_buf
+                .push_slice(&[Quat::One, Quat::Two, Quat::Three, Quat::Zero])
+                .unwrap();
+            let encoded = delta_encode(&seq_buf).unwrap();
+            let decoded = delta_decode(&encoded).unwrap();
+            assert_eq!(decoded, seq_buf);
+        }
+
+        let elapsed = start.elapsed().as_nanos();
+        report_bench(
+            "15_ring_stream_wm_and_delta",
+            iters,
+            elapsed,
+            "ring stream + watermarks + delta RLE",
+        );
+    }
+
+    #[test]
+    fn test_16_frame_v1_delimited_and_reassembly() {
+        let start = Instant::now();
+        let iters = 25_000u128;
+
+        for seq in 0..(iters as u16) {
+            let mut tx: QuatBuffer<8> = QuatBuffer::new();
+            tx.push_slice(&[Quat::Three, Quat::Two, Quat::One, Quat::Zero, Quat::Two])
+                .unwrap();
+
+            let framer = QuatFrame::<8>;
+            let mut wire = [0u8; 32];
+            let frame_len = framer
+                .encode_v1(&tx, FRAME_FLAG_NONE, seq, &mut wire)
+                .unwrap();
+
+            let mut delimited = [0u8; 64];
+            let delim_len = encode_delimited(&wire[..frame_len], &mut delimited).unwrap();
+
+            let mut decoded_wire = [0u8; 32];
+            let (dec_len, consumed) = decode_delimited(&delimited[..delim_len], &mut decoded_wire).unwrap();
+            assert_eq!(consumed, delim_len);
+
+            let (meta, rx) = framer.decode_v1(&decoded_wire[..dec_len], Some(seq)).unwrap();
+            assert_eq!(meta.seq, seq);
+            assert_eq!(rx, tx);
+
+            let mut reasm: FrameReassembler<16> = FrameReassembler::new();
+            let mid = dec_len / 2;
+            assert_eq!(
+                reasm.push_fragment(0, false, &decoded_wire[..mid]).unwrap(),
+                None
+            );
+            let done = reasm
+                .push_fragment(1, true, &decoded_wire[mid..dec_len])
+                .unwrap();
+            assert_eq!(done, Some(&decoded_wire[..dec_len]));
+        }
+
+        let elapsed = start.elapsed().as_nanos();
+        report_bench(
+            "16_frame_v1_delimited_reasm",
+            iters,
+            elapsed,
+            "v1 frame + escape framing + reassembly",
         );
     }
 }

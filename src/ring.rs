@@ -11,6 +11,21 @@ pub struct QuatRingBuffer<const MAX_BYTES: usize> {
     len: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WatermarkConfig {
+    pub low: usize,
+    pub high: usize,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct StreamStats {
+    pub pushed: u64,
+    pub popped: u64,
+    pub overwritten: u64,
+    pub high_watermark_hits: u64,
+}
+
+
 impl<const MAX_BYTES: usize> Default for QuatRingBuffer<MAX_BYTES> {
     fn default() -> Self {
         Self::new()
@@ -135,5 +150,94 @@ impl<const MAX_BYTES: usize> QuatRingBuffer<MAX_BYTES> {
             return Err(QuatError::BufferEmpty);
         }
         self.read_slot(self.head)
+    }
+
+    /// Peeks at the `offset`-th element from the head (`0` is the oldest element) without removing it.
+    pub fn peek_at(&self, offset: usize) -> Result<Quat, QuatError> {
+        if offset >= self.len {
+            return Err(QuatError::IndexOutOfBounds {
+                index: offset,
+                len: self.len,
+            });
+        }
+        let cap = self.capacity();
+        let slot = (self.head + offset) % cap;
+        self.read_slot(slot)
+    }
+
+    /// Pops up to `out.len()` elements into `out` and returns how many quats were read.
+    pub fn drain_into(&mut self, out: &mut [Quat]) -> usize {
+        let mut count = 0;
+        for slot in out.iter_mut() {
+            match self.pop() {
+                Ok(q) => {
+                    *slot = q;
+                    count += 1;
+                }
+                Err(_) => break,
+            }
+        }
+        count
+    }
+
+    /// Pushes as many quats as fit from `input` and returns how many were accepted.
+    pub fn push_stream(&mut self, input: &[Quat]) -> usize {
+        let mut written = 0;
+        for &q in input {
+            if self.push(q).is_err() {
+                break;
+            }
+            written += 1;
+        }
+        written
+    }
+
+    /// Checks whether current occupancy reached or exceeded `wm.high`.
+    #[inline]
+    pub const fn is_above_high_watermark(&self, wm: WatermarkConfig) -> bool {
+        self.len >= wm.high
+    }
+
+    /// Checks whether current occupancy dropped to or below `wm.low`.
+    #[inline]
+    pub const fn is_below_low_watermark(&self, wm: WatermarkConfig) -> bool {
+        self.len <= wm.low
+    }
+
+    /// Pushes a quat while updating streaming counters and watermark hit metrics.
+    pub fn push_tracked(
+        &mut self,
+        quat: Quat,
+        wm: Option<WatermarkConfig>,
+        stats: &mut StreamStats,
+    ) -> Result<(), QuatError> {
+        self.push(quat)?;
+        stats.pushed = stats.pushed.saturating_add(1);
+        if let Some(cfg) = wm {
+            if self.len >= cfg.high {
+                stats.high_watermark_hits = stats.high_watermark_hits.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
+    /// Overwrite-push variant that tracks evictions and watermark crossings.
+    pub fn push_overwrite_tracked(
+        &mut self,
+        quat: Quat,
+        wm: Option<WatermarkConfig>,
+        stats: &mut StreamStats,
+    ) -> Result<Option<Quat>, QuatError> {
+        let evicted = self.push_overwrite(quat)?;
+        stats.pushed = stats.pushed.saturating_add(1);
+        if evicted.is_some() {
+            stats.overwritten = stats.overwritten.saturating_add(1);
+        }
+        if let Some(cfg) = wm {
+            if self.len >= cfg.high {
+                stats.high_watermark_hits = stats.high_watermark_hits.saturating_add(1);
+            }
+        }
+        Ok(evicted)
     }
 }
