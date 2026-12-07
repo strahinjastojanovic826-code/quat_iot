@@ -105,7 +105,7 @@ Decoded v1 frame: version = 1, flags = 0, seq = 42, quat_count = 6, payload_matc
 
 # Benchmark Results (`quat_iot`)
 
-Captured in debug mode (`unoptimized + debuginfo`), with all 12 tests passing in `0.11s`[cite: 3].
+Captured in debug mode (`unoptimized + debuginfo`), with all 12 tests passing in `0.11s`.
 
 | Benchmark | Iterations | Total Time | Time / Op | Throughput (~ops/s) | Workload / Notes |
 | --- | ---: | ---: | ---: | ---: | --- |
@@ -125,7 +125,7 @@ Captured in debug mode (`unoptimized + debuginfo`), with all 12 tests passing in
 | `16_frame_v1_delimited_reasm` | 25,000 | 43,739,900 ns | 1,749 ns/op | 571,560 | v1 frame + escape framing + reassembly |
 | `09_frame_crc_roundtrip` | 75,000 | 69,808,200 ns | 930 ns/op | 10,743,72 | encode/decode + CRC err |
 | `12_max_stress_iot_pipeline` | 1,000,000 | 136,337,800 ns | 136 ns/op | 7,334,723 | 1M quats (250kB raw -> 62.5kB packed) |
-[cite: 5]
+
 
 # With release:
 
@@ -146,7 +146,7 @@ Captured in debug mode (`unoptimized + debuginfo`), with all 12 tests passing in
 | `08_rle_encode_decode` | 50,000 | 2,867,700 ns | 57 ns/op | ~17435575 | 10-quat RLE roundtrip |
 | `11_high_ring_rle_stream` | 250,000 | 2,703,400 ns | 10 ns/op | ~92476141 | 250k quats ring + RLE |
 | `16_frame_v1_delimited_reasm` | 25,000 | 1,361,800 ns | 54 ns/op | ~18358055 | v1 frame + escape framing + reassembly |
-| `12_max_stress_iot_pipeline` | 1,000,000 | 5,690,900 ns | 5 ns/op | ~175719130 | 1M quats (250kB raw -> 62.5kB packed) |[cite: 6]
+| `12_max_stress_iot_pipeline` | 1,000,000 | 5,690,900 ns | 5 ns/op | ~175719130 | 1M quats (250kB raw -> 62.5kB packed) |
 
 ### Project Structure
 
